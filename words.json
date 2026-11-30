@@ -1,0 +1,26 @@
+{
+  "zh": {
+    "why_timeout": "逾時",
+    "why_down": "連唔到",
+    "why_bad": "回覆格式唔啱",
+    "why_failed": "做唔到",
+    "ens_agree": "（雙機合奏：主機與副機 {peer_model} 結果一致 [{how}]。）",
+    "ens_pick_host": "（雙機合奏：兩機有分歧，經裁決採用主機答案 [{how}]。）",
+    "ens_pick_peer": "（雙機合奏：經裁決直接採用副機 {peer_model} 答案 [{how}]。）",
+    "ens_pick_peer_fix": "（雙機合奏：副機 {peer_model} 依格式要求修正後採用 [{how}]。）",
+    "ens_pick_judge": "（雙機合奏：兩機分歧，經深度複核得出最終答案 [{how}]。）",
+    "ens_fallback": "（雙機合奏冇做到：副機{why}，呢個係主機單獨嘅答案。）"
+  },
+  "en": {
+    "why_timeout": "timed out",
+    "why_down": "could not be reached",
+    "why_bad": "sent a malformed reply",
+    "why_failed": "could not do the job",
+    "ens_agree": "(Ensemble: host and {peer_model} agreed [{how}].)",
+    "ens_pick_host": "(Ensemble: candidates differed; selected host answer [{how}].)",
+    "ens_pick_peer": "(Ensemble: selected {peer_model} answer verbatim [{how}].)",
+    "ens_pick_peer_fix": "(Ensemble: {peer_model} fixed failed constraints [{how}].)",
+    "ens_pick_judge": "(Ensemble: candidates differed; deep verification produced the final answer [{how}].)",
+    "ens_fallback": "(Ensemble skipped: second machine {why}; host answer returned alone.)"
+  }
+}

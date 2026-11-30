@@ -1,0 +1,7 @@
+{
+  "peer_url": "http://192.168.1.20:8106",
+  "key_file": "peer_key",
+  "peer_model": "qwen3.8:27b",
+  "timeout": 600,
+  "mode": "ensemble"
+}
