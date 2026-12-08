@@ -2,7 +2,7 @@
 import json, os
 
 DEFAULTS = {
-    'peer_url': '',              # the other machine's lamellar web entry, e.g. http://192.168.1.20:8104
+    'peer_url': '',              # the other machine's lamellar web entry, e.g. http://192.168.1.10:8104
     'key': '', 'key_file': 'peer_key',   # X-Lamellar-Key; key_file is relative to the duet dir
     'timeout': 600,              # seconds to wait for one peer answer
     'connect_timeout': 5,

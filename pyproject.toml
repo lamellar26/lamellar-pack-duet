@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lamellar-pack-duet"
+dynamic = ["version"]
+description = "Dual-machine ensemble, debate, checker, and pluggable pack-arbitrator plate for Lamellar."
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "Apache-2.0"}
+authors = [{name = "Lamellar Authors"}]
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=7.0"]
+
+[project.urls]
+Homepage = "https://github.com/lamellar26/lamellar-pack-duet"
+Source = "https://github.com/lamellar26/lamellar-pack-duet"
+
+[tool.setuptools]
+py-modules = ["pack"]
+include-package-data = true
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["duetcore*"]
+
+[tool.setuptools.data-files]
+"share/lamellar-pack-duet" = ["pack.json", "words.json", "duet.example.json"]
+
+[tool.setuptools.dynamic]
+version = {attr = "duetcore.__version__"}

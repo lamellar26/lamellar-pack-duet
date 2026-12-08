@@ -1,101 +1,28 @@
-# duet: the two-machine ensemble plate for lamellar
+# lamellar-pack-duet
 
-[lamellar](https://github.com/lamellar26/lamellar) is armor for small local models: plates you add one at a time, each making a small model more capable. **duet** pairs two local machines running **different open-weight models** (for example, Gemma 4 26B MoE on Machine A + Qwen 27B Dense on Machine B) to reach frontier-class accuracy completely offline, with zero cloud API cost.
+Two machines, one job. A lamellar plate that lets a second machine (another GPU, another model) check or share the work.
 
-```
-lamellar pack install https://github.com/lamellar26/lamellar-pack-duet
-```
+- **debate**: while this machine works on the task, the second machine answers the same task on its own. At delivery the two final answers are compared (numbers from the `ANSWER:` line automatically; anything else is judged by this machine's model). If they differ, each side sees the other's answer and revises, at most `max_rounds` (default 2) rounds. If they still differ after the last round there is no winner: the answer is marked "no consensus" and both answers are listed for a human to decide (duet_log final_from = none).
+  - Same background on both sides: the peer gets the earlier turns of this conversation (user turns in full, this machine's earlier answers trimmed to `history_answer_chars` and marked as possibly wrong; tool output, internal bounces and compaction notes left out), remembered facts, methods (skills) and customer requirements that apply, and the files mentioned in the conversation (uploaded to its `uploads/`). Raw text, never a summary by this machine. Budget `history_chars` (24000), newest turns first.
+  - One peer conversation per host conversation (`duet-<hash>-<gen>`); each task only carries what the peer has not been sent yet (state in `<duet dir>/debate_sync/`). A failed send is sent again; a reset host conversation starts a new peer conversation.
+- **subagent**: both machines work at the same time. This machine gets `delegate(task, files)`, `delegate_status()` and `delegate_wait(id)`. The work is split into small self-contained pieces (a few minutes each); one piece runs on the second machine at a time while this machine does its own piece. When a piece finishes, the next tool result says so (core 0.2.10 `after_tool` hook); this machine collects it (returns at once), checks it and hands over the next piece. Guards: a second `delegate` while one is running or uncollected is refused; `delegate_wait` right after `delegate` with no own work in between is refused once; pieces over `max_files` (8) or `max_task_chars` (6000) are refused with "split it"; after `idle_nudge` (6) own tool calls with the second machine idle, one reminder. Files come back sha256-checked under `delegated/<id>/`, unverified, and the answer is bounced once if nothing checked them.
 
-## How Ensemble works
+- **checker** (maker-checker): this machine is the maker and does the task as usual. When it has an answer, the second machine (the checker) gets the task, the same background as in debate (its own peer conversation, `<session>#checker`), the answer, and the files the job created or changed (up to `check_files` 12, uploaded to its `uploads/`; inputs, `delegated/`, caches and dot-dirs are not counted). It replies `VERDICT: PASS|FIX`, `PROBLEMS:` (each `[must-fix]` or `[minor]`) and `SUGGESTIONS:`. FIX sends the review back to the maker (verify each must-fix, fix the real ones, say why for the rest), then the checker looks again; at most `max_rounds` (2). The answer ends with the verdict, any problems still open, and the checker's suggestions (`review_chars` 1500). A checker that does not follow the format is shown as "unknown" with an excerpt. If both debate and checker are on, debate wins (they use the same answer-time hooks); entries turn on only one.
 
-Unlike multi-round debate (where models often copy each other's mistakes and slow down), **duet ensemble** never asks a model to rewrite a winning answer:
-
-1. **Parallel independent solve** — As soon as a task arrives, the host runs locally while the peer solves the same task in parallel over LAN via `lamellar.entry.server`.
-2. **Exact-agreement early exit** — If both machines independently reach the same numeric answer, multiple-choice letter, or functionally equivalent code, the answer is delivered immediately with zero extra calls.
-3. **Deterministic verification first** —
-   - **Code tasks**: extracts both functions, executes embedded doctests + generated edge-case differential tests in an isolated subprocess, and picks the passing candidate verbatim.
-   - **Constrained formatting tasks**: checks explicit constraints (word/sentence counts, keywords, JSON, casing, forbidden characters) deterministically and triggers a targeted fix only when needed.
-   - **Custom domain packs**: other lamellar plates can register an `ensemble_verify` hook to score candidates deterministically before any LLM judge runs.
-4. **Anonymized `think=True` pairwise judge** — Only on genuine disagreements, candidates are presented in deterministic pseudo-random order (`Candidate 1` vs `Candidate 2`, zero position bias) to a deep-thinking verifier, and the winning candidate is delivered **verbatim**.
-5. **Graceful single-machine fallback** — If the peer is offline, busy, or times out, the host delivers its own answer cleanly without failing the task.
-
-## Measured (120-question benchmark, seed=42)
-
-Two consumer 16 GB VRAM machines (Machine A: `gemma26` MoE 96K as Host; Machine B: `qwen27` Dense 96K as Peer), compared against single-machine runs and a cloud frontier baseline:
-
-| Benchmark (30 each) | Single Qwen 27B | Duet Ensemble (Qwen Host + Gemma Peer) | Duet Ensemble (Gemma Host + Qwen Peer) | Cloud Grok (USD 8.72) |
-| :--- | :---: | :---: | :---: | :---: |
-| **GSM8K** (math) | — | 30 / 30 (100%) | **30 / 30 (100%)** | — |
-| **HumanEval** (code) | — | 30 / 30 (100%) | **30 / 30 (100%)** | — |
-| **IFEval** (constraints) | — | 30 / 30 (100%) | 28 / 30 (93.3%) | — |
-| **GPQA Diamond** (science) | — | 24 / 30 (80.0%) | **27 / 30 (90.0%)** | — |
-| **Total** | — | 114 / 120 (95.0%) | **115 / 120 (95.8%)** | **115 / 120 (95.8%)** |
-| **Wall time** | 112.3 min | 139.0 min | **111.6 min** | — |
-
-Key finding: putting the fast MoE model (`gemma26`) as Host cuts total wall time by 20% (even faster than a single dense 27B model) while giving the `think=True` pairwise judge full headroom on hard GPQA disagreements (90% GPQA).
+The second machine is a plain lamellar web entry (`lamellar.entry.server`) with its own model and no duet plate, so it can never call back. Every task sent to it carries `[duet:depth=1]`, and a job carrying that mark never goes to a peer. If the peer is down, slow, or replies with something malformed, the job finishes on this machine alone and the answer says so.
 
 ## Setup
 
-### 1. Peer machine (Machine B)
+`<state_dir>/duet/duet.json`:
 
-Run a standard `lamellar` web entry bound to your LAN interface (no `duet` plate installed on the peer):
-
-```bash
-python3 -m lamellar.entry.server --config ~/.lamellar-peer/entry.json
+```
+{"peer_url": "http://<peer>:8104", "key_file": "peer_key", "timeout": 900, "max_rounds": 2}
 ```
 
-Keep the peer API key in a `600`-permission file and restrict the peer port to Machine A's LAN/VPN IP via firewall.
+`peer_key` (mode 600) holds the peer entry's `api_key`. Settings may also be given as `"duet": {...}` in worker.json.
 
-### 2. Host machine (Machine A)
+The plate does nothing unless a mode is on: `LAMELLAR_DUET=debate`, `subagent`, `checker` or `debate,subagent` in the worker's environment (an entry sets it per job, e.g. core 0.2.7 `variants` or `Entry.run(job=...)`), or `"mode"` in the settings.
 
-Copy `duet.example.json` to `<state_dir>/duet/duet.json` and place the peer API key in `<state_dir>/duet/peer_key` (`chmod 600`):
+Each duet job writes one row to the `duet_log` table in armor.db and emits `duet` events (`peer_start`, `peer_end`, `compare`, `verdict`).
 
-```json
-{
-  "peer_url": "http://192.168.1.20:8106",
-  "key_file": "peer_key",
-  "peer_model": "qwen3.8:27b",
-  "timeout": 600,
-  "mode": "ensemble"
-}
-```
-
-Enable the plate in `worker.json`:
-
-```json
-{
-  "packs": ["duet"],
-  "duet": { "mode": "ensemble" }
-}
-```
-
-Or toggle per run with an environment variable:
-
-```bash
-LAMELLAR_DUET=ensemble lamellar run "Solve..."
-```
-
-## Custom domain verifiers (`ensemble_verify` hook)
-
-Any domain plate can plug deterministic verification straight into `duet` without modifying `duet` itself:
-
-```python
-def my_verifier(task, host_ans, peer_ans, cfg):
-    # Return None if not applicable to this task.
-    # Otherwise return {"pick": "host" | "peer", "how": "my_pack:rules"}
-    # or {"pick": "judge", "host_text": ..., "peer_text": ..., "rubric": ..., "how": "my_pack:judge"}
-    ...
-
-def register(api):
-    api.on("ensemble_verify", my_verifier)
-```
-
-## Tests
-
-```bash
-git clone https://github.com/lamellar26/lamellar
-git clone https://github.com/lamellar26/lamellar-pack-duet duet
-cd duet && LAMELLAR_CORE=../lamellar python3 -m unittest discover -s tests -v
-```
-
-Apache-2.0. See `LICENSE`.
+Requires core 0.2.9 (0.2.10 for the finish notice). Standard library only. Tests: `python3 -m unittest discover -s tests` (set `LAMELLAR_ROOT` to the core checkout).

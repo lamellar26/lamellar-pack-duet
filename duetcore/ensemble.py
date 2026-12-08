@@ -5,6 +5,7 @@
 3. Anonymized deep-thinking (think=True) pairwise judge on genuine disagreements (math, multiple-choice, code
    counterexamples, open-ended disagreements), returning the winning candidate verbatim (host or peer).
 """
+import copy
 import ast, hashlib, json, os, re, subprocess, sys, tempfile, threading, time, urllib.request, uuid
 from concurrent.futures import ThreadPoolExecutor
 from . import compare, config, context as _context, log, peer as _peer
@@ -562,7 +563,7 @@ def _snapshot_cwd(cwd, limit=2000, ignore_dir=None):
 class Ensemble:
     """Parallel Qwen + Gemma solver with deterministic verification and anonymized think=True arbitration."""
 
-    def __init__(self, cfg, o, task, cwd, peer=None, judge_chat=None, session='', messages=None, skills=None, armor=None, kal=None, verifiers=None):
+    def __init__(self, cfg, o, task, cwd, peer=None, judge_chat=None, session='', messages=None, skills=None, armor=None, kal=None):
         self.cfg, self.o, self.task, self.cwd = cfg, o, task, cwd
         self.peer = peer or _peer.Peer(o)
         self.judge_chat = judge_chat or _default_chat
@@ -572,7 +573,6 @@ class Ensemble:
         self.chat = self.ctx.chat if self.ctx else 'duet-' + uuid.uuid4().hex[:12]
         self.footer = None
         self.done = False
-        self.verifiers = list(verifiers or ())
         self.t0 = time.time()
         self.peer_secs = 0.0
         self._res = None
@@ -1031,9 +1031,84 @@ class Ensemble:
             return self._finish(peer, 'ens_pick_peer', 'peer', None, None, None, r, how='format:peer_pref')
         return None
 
+    def judge_pair(self, rubric, host_text, peer_text, task_max_chars=2400, clip_chars=4800, clip_head=3600):
+        """Public helper allowing domain pack arbitrators to invoke Duet's anonymized blind judge.
+
+        Returns (pick_peer: bool | None, used_fast: bool).
+        """
+        c1, c2, swapped = self._order(host_text, peer_text)
+        prompt = THINK_JUDGE_OPEN.format(
+            task=rubric + "\n" + self._task_with_ref(task_max_chars),
+            c1=_clip_head_tail(c1, clip_chars, head=clip_head),
+            c2=_clip_head_tail(c2, clip_chars, head=clip_head),
+        )
+        out, used_fast = self._think_judge(prompt)
+        v = _parse_verdict(out)
+        if v in ('1', '2'):
+            pick_peer = (v == '1') if swapped else (v == '2')
+            return pick_peer, used_fast
+        return None, used_fast
+
+    def _discover_pack_arbitrators(self):
+        """Discover optional domain arbitrators exported by sibling Lamellar packs (get_duet_arbitrator)."""
+        import importlib.util
+        found = []
+        seen_mods = set()
+        # 1) Already-loaded pack modules in sys.modules (zero duplicate import)
+        for mod_name, mod in list(sys.modules.items()):
+            fn = getattr(mod, 'get_duet_arbitrator', None)
+            if callable(fn) and mod_name not in seen_mods:
+                seen_mods.add(mod_name)
+                try:
+                    arb = fn(self.cfg)
+                    if arb is not None and callable(getattr(arb, 'arbitrate', None)):
+                        found.append(arb)
+                except Exception:
+                    pass
+        if found:
+            return found
+
+        # 2) Fallback: scan configured packs_dir for sibling pack.py exporting get_duet_arbitrator
+        for pd in list(self.cfg.get('packs_dir') or []):
+            if not pd or not os.path.isdir(pd):
+                continue
+            for entry in sorted(os.listdir(pd)):
+                if entry == 'duet':
+                    continue
+                pack_dir = os.path.join(pd, entry)
+                pack_file = os.path.join(pack_dir, 'pack.py')
+                if not os.path.isfile(pack_file):
+                    continue
+                try:
+                    src_head = open(pack_file, encoding='utf-8', errors='ignore').read()
+                    if 'def get_duet_arbitrator' not in src_head:
+                        continue
+                    if pack_dir not in sys.path:
+                        sys.path.insert(0, pack_dir)
+                    spec = importlib.util.spec_from_file_location(f'_lamellar_pack_{entry}', pack_file)
+                    if spec and spec.loader:
+                        mod = importlib.util.module_from_spec(spec)
+                        spec.loader.exec_module(mod)
+                        fn = getattr(mod, 'get_duet_arbitrator', None)
+                        if callable(fn):
+                            arb = fn(self.cfg)
+                            if arb is not None and callable(getattr(arb, 'arbitrate', None)):
+                                found.append(arb)
+                except Exception:
+                    pass
+        return found
+
     def on_answer(self, answer):
         """render_answer: wait for peer, arbitrate cleanly, return chosen answer verbatim + footer."""
         if self.done:
+            arb = getattr(self, '_active_arbitrator', None)
+            if arb is not None and callable(getattr(arb, 'on_bounce', None)):
+                try:
+                    restored = arb.on_bounce(self, answer)
+                    if restored is not None:
+                        return restored
+                except Exception as bexc:
+                    sys.stderr.write(f"[duet:pack-bounce] warn: {bexc!r}\n")
             return self.with_footer(answer)
         r = self._wait()
         if not r.ok:
@@ -1042,6 +1117,17 @@ class Ensemble:
         if self.ctx:
             self.ctx.commit()
         peer_ans = _strip_mark(r.answer)
+
+        # 0. Generic pack arbitrator hook (domain packs plug in via get_duet_arbitrator(cfg))
+        for arb in self._discover_pack_arbitrators():
+            try:
+                res = arb.arbitrate(self, answer, peer_ans, r)
+            except Exception as aexc:
+                sys.stderr.write(f"[duet:pack-arbitrator] warn: {aexc!r}\n")
+                res = None
+            if res is not None:
+                self._active_arbitrator = arb
+                return res
 
         # Safety for real-world file-editing tasks: only short-circuit when the task allows file writes
         # and either explicit write tools were used or bash left real deliverables (not scratch files failing format rules)
@@ -1053,38 +1139,6 @@ class Ensemble:
             hn, hp, _, _ = check_constraints(self.task, answer)
             if hn == 0 or hp == hn:
                 return self._finish(answer, 'ens_pick_host', 'host', None, None, None, r, how='local_files')
-
-        # 0. Optional domain verifier hook (other packs may register `ensemble_verify` via lamellar hooks)
-        if self.verifiers:
-            for fn in self.verifiers:
-                try:
-                    vres = fn(self.task, answer, peer_ans, self.cfg)
-                except Exception:
-                    vres = None
-                if isinstance(vres, dict):
-                    pick = vres.get('pick')
-                    how = vres.get('how') or 'pack:verifier'
-                    hv_s, pv_s = vres.get('host_val'), vres.get('peer_val')
-                    if pick == 'peer':
-                        return self._finish(peer_ans, 'ens_pick_peer', 'peer', False, hv_s, pv_s, r, how=how)
-                    if pick == 'host':
-                        return self._finish(answer, 'ens_pick_host', 'host', False, hv_s, pv_s, r, how=how)
-                    if pick == 'judge' and vres.get('host_text') and vres.get('peer_text'):
-                        c1, c2, swapped = self._order(vres['host_text'], vres['peer_text'])
-                        rubric = vres.get('rubric') or ''
-                        prompt = THINK_JUDGE_OPEN.format(
-                            task=(rubric + '\n' if rubric else '') + self._task_with_ref(2400),
-                            c1=_clip_head_tail(c1, 4800, head=3600),
-                            c2=_clip_head_tail(c2, 4800, head=3600),
-                        )
-                        out, used_fast = self._think_judge(prompt)
-                        jtag = f"{how}_fast" if used_fast else how
-                        v = _parse_verdict(out)
-                        if v in ('1', '2'):
-                            pick_peer = (v == '1') if swapped else (v == '2')
-                            if pick_peer:
-                                return self._finish(peer_ans, 'ens_pick_peer', 'peer', False, hv_s, pv_s, r, how=jtag)
-                            return self._finish(answer, 'ens_pick_host', 'host', False, hv_s, pv_s, r, how=jtag)
 
         # 1. Scalar numeric answers (GSM8K / calculations)
         hv, pv = compare.final_value(answer), compare.final_value(peer_ans)

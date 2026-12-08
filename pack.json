@@ -1,6 +1,6 @@
 {
   "name": "duet",
-  "version": "0.1.0",
-  "requires_core": "0.2.12",
-  "description": "Ensemble plate for lamellar: two local machines solve independently in parallel, verify code/format constraints deterministically, and use an anonymized think=True pairwise judge on disagreements to deliver the winning answer verbatim."
+  "version": "0.2.0",
+  "requires_core": "0.2.9",
+  "description": "Duet plate: two machines, one job. debate = parallel dual-solve with revision rounds. subagent = delegate independent sub-tasks to the peer. checker = maker-checker review. ensemble = parallel dual-solve + deterministic code/format verification + anonymized think=True pairwise judge delivering the winning answer verbatim."
 }
